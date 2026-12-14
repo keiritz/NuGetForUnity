@@ -16,7 +16,7 @@ namespace NugetForUnity
     ///     and checks whether the built-in version satisfies the version range requested by a NuGet package.
     ///     <para>
     ///         Since Unity 6.5 the Editor ships assemblies like <c>System.Text.Json</c> or <c>System.Collections.Immutable</c> inside
-    ///         <c>{EditorApplication.applicationContentsPath}/BCLExtensions</c>. Unity always resolves to its built-in version and drops
+    ///         <c>BCLExtensions</c> under the Editor contents directory. Unity always resolves to its built-in version and drops
     ///         any other version of the same assembly from the build (see <c>UUM-139823</c>). Therefore we can't install a different version
     ///         from NuGet. The list of built-in packages and versions is read from the <c>PackageOverrides.txt</c> of the
     ///         targeting pack, the same file the .NET SDK uses to drop package references that are satisfied by a framework.
@@ -30,12 +30,12 @@ namespace NugetForUnity
     {
         /// <summary>
         ///     The name of the environment variable that can be used to specify the Unity Editor contents path
-        ///     (the directory containing <c>BCLExtensions</c>) when running outside of Unity (e.g. in the CLI).
+        ///     when running outside of Unity (e.g. in the CLI).
         /// </summary>
         internal const string ContentsPathEnvironmentVariable = "NUGETFORUNITY_UNITY_CONTENTS_PATH";
 
         /// <summary>
-        ///     The path of the file listing the built-in packages, relative to the Unity Editor contents path.
+        ///     The path of the file listing the built-in packages, relative to the platform's scripting resources directory.
         ///     Unity 6.5 ships a <c>netstandard2.1</c> and a <c>net8.0</c> targeting pack, the Mono based Editor and Players use the
         ///     <c>netstandard2.1</c> pack, which is also a superset of the <c>net8.0</c> pack.
         /// </summary>
@@ -221,32 +221,64 @@ namespace NugetForUnity
                 }
 
                 var unknownSource =
-                    $"The Unity Editor installation path is unknown, so the packages built into Unity {Application.unityVersion} can't be verified. Set the environment variable '{ContentsPathEnvironmentVariable}' to the Unity Editor contents directory (the directory containing 'BCLExtensions') to enable the check.";
+                    $"The Unity Editor installation path is unknown, so the packages built into Unity {Application.unityVersion} can't be verified. Set the environment variable '{ContentsPathEnvironmentVariable}' to the Unity Editor contents directory to enable the check.";
                 Debug.LogWarning(unknownSource);
                 return new Snapshot(UnityBuiltInPackageOverridesState.Unknown, unknownSource, noPackages);
             }
 
-            var overridesFilePath = Path.GetFullPath(Path.Combine(contentsPath, OverridesFileRelativePath));
-            if (!File.Exists(overridesFilePath))
+            var overridesFilePaths = new[]
             {
-                if (!unityShipsBuiltInPackages)
+                Path.GetFullPath(Path.Combine(contentsPath, OverridesFileRelativePath)),
+                Path.GetFullPath(Path.Combine(contentsPath, "Resources", "Scripting", OverridesFileRelativePath)),
+            };
+            foreach (var overridesFilePath in overridesFilePaths)
+            {
+                var detected = DetectAtPath(overridesFilePath, noPackages);
+                if (detected != null)
                 {
-                    return new Snapshot(
-                        UnityBuiltInPackageOverridesState.NotApplicable,
-                        $"Unity {Application.unityVersion} doesn't ship Base Class Library extensions ('{overridesFilePath}' doesn't exist).",
-                        noPackages);
+                    return detected;
                 }
+            }
 
+            var searchedPaths = string.Join("', '", overridesFilePaths);
+            if (!unityShipsBuiltInPackages)
+            {
+                return new Snapshot(
+                    UnityBuiltInPackageOverridesState.NotApplicable,
+                    $"Unity {Application.unityVersion} doesn't ship Base Class Library extensions (no file found at '{searchedPaths}').",
+                    noPackages);
+            }
+
+            return new Snapshot(
+                UnityBuiltInPackageOverridesState.Unavailable,
+                $"Unity {Application.unityVersion} is expected to ship Base Class Library extensions but no file was found at '{searchedPaths}'.",
+                noPackages);
+        }
+
+        [CanBeNull]
+        private static Snapshot DetectAtPath(string overridesFilePath, Dictionary<string, NugetPackageVersion> noPackages)
+        {
+            string[] lines;
+            try
+            {
+                lines = File.ReadAllLines(overridesFilePath);
+            }
+            catch (Exception exception) when (exception is FileNotFoundException || exception is DirectoryNotFoundException)
+            {
+                return null;
+            }
+            catch (Exception exception)
+            {
                 return new Snapshot(
                     UnityBuiltInPackageOverridesState.Unavailable,
-                    $"Unity {Application.unityVersion} is expected to ship Base Class Library extensions but the file '{overridesFilePath}' doesn't exist.",
+                    $"Failed to read the file '{overridesFilePath}': {exception.Message}",
                     noPackages);
             }
 
             try
             {
                 var invalidLines = new List<string>();
-                var packages = Parse(File.ReadAllLines(overridesFilePath), invalidLines);
+                var packages = Parse(lines, invalidLines);
                 if (invalidLines.Count > 0)
                 {
                     Debug.LogWarningFormat(
